@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"fmt"
 	"log"
+	"os"
+	"strings"
 
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/tyler-smith/go-bip32"
@@ -12,21 +14,40 @@ import (
 )
 
 func main() {
-	// Generate entropy (128 bits for 12-word mnemonic, 256 bits for 24-word)
-	entropy, err := generateEntropy(128)
-	if err != nil {
-		log.Fatal("Error generating entropy:", err)
-	}
+	var mnemonic string
+	var err error
 
-	// Generate mnemonic from entropy
-	mnemonic, err := bip39.NewMnemonic(entropy)
-	if err != nil {
-		log.Fatal("Error generating mnemonic:", err)
-	}
+	// Check if a mnemonic phrase was provided as command-line argument
+	if len(os.Args) > 1 {
+		// Join all arguments (in case the phrase is passed as multiple args or quoted)
+		mnemonic = strings.Join(os.Args[1:], " ")
+		mnemonic = strings.TrimSpace(mnemonic)
 
-	fmt.Println("=== Generated Seed Phrase ===")
-	fmt.Println(mnemonic)
-	fmt.Println()
+		// Validate the provided mnemonic
+		if !bip39.IsMnemonicValid(mnemonic) {
+			log.Fatal("Error: Invalid mnemonic phrase provided")
+		}
+
+		fmt.Println("=== Using Provided Seed Phrase ===")
+		fmt.Println(mnemonic)
+		fmt.Println()
+	} else {
+		// Generate entropy (128 bits for 12-word mnemonic, 256 bits for 24-word)
+		entropy, err := generateEntropy(128)
+		if err != nil {
+			log.Fatal("Error generating entropy:", err)
+		}
+
+		// Generate mnemonic from entropy
+		mnemonic, err = bip39.NewMnemonic(entropy)
+		if err != nil {
+			log.Fatal("Error generating mnemonic:", err)
+		}
+
+		fmt.Println("=== Generated Seed Phrase ===")
+		fmt.Println(mnemonic)
+		fmt.Println()
+	}
 
 	// Generate seed from mnemonic (with optional passphrase, empty here)
 	seed := bip39.NewSeed(mnemonic, "")
@@ -65,6 +86,7 @@ func generateEntropy(bitSize int) ([]byte, error) {
 
 func deriveEthAddressAndKey(masterKey *bip32.Key, index uint32) (string, string, error) {
 	// BIP44 path for Ethereum: m/44'/60'/0'/0/index
+
 	// 44' (purpose)
 	purposeKey, err := masterKey.NewChildKey(bip32.FirstHardenedChild + 44)
 	if err != nil {
