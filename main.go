@@ -3,10 +3,16 @@ package main
 import (
 	"crypto/ecdsa"
 	"crypto/rand"
+	"encoding/hex"
+	"flag"
 	"fmt"
 	"log"
-	"os"
+	"math"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/tyler-smith/go-bip32"
@@ -14,13 +20,23 @@ import (
 )
 
 func main() {
+	pattern := flag.String("pattern", "", "search for a private key whose address starts with this hex prefix (e.g. 0xaab)")
+	flag.Parse()
+
+	if *pattern != "" {
+		if err := searchVanityAddress(*pattern); err != nil {
+			log.Fatal("Error: ", err)
+		}
+		return
+	}
+
 	var mnemonic string
 	var err error
 
 	// Check if a mnemonic phrase was provided as command-line argument
-	if len(os.Args) > 1 {
+	if flag.NArg() > 0 {
 		// Join all arguments (in case the phrase is passed as multiple args or quoted)
-		mnemonic = strings.Join(os.Args[1:], " ")
+		mnemonic = strings.Join(flag.Args(), " ")
 		mnemonic = strings.TrimSpace(mnemonic)
 
 		// Validate the provided mnemonic
@@ -64,7 +80,7 @@ func main() {
 	fmt.Println("(BIP44 Path: m/44'/60'/0'/0/index)")
 	fmt.Println()
 
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 14; i++ {
 		address, privateKey, err := deriveEthAddressAndKey(masterKey, uint32(i))
 		if err != nil {
 			log.Printf("Error deriving address %d: %v\n", i, err)
@@ -76,6 +92,92 @@ func main() {
 		fmt.Printf("  Private Key: %s\n", privateKey)
 		fmt.Println()
 	}
+}
+
+// searchVanityAddress generates random private keys on all CPU cores until
+// one yields an address starting with the given hex prefix (case-insensitive).
+func searchVanityAddress(pattern string) error {
+	prefix := strings.ToLower(strings.TrimPrefix(strings.TrimPrefix(pattern, "0x"), "0X"))
+	if prefix == "" {
+		return fmt.Errorf("pattern must contain at least one hex character after 0x")
+	}
+	if len(prefix) > 40 {
+		return fmt.Errorf("pattern is longer than an address (40 hex characters)")
+	}
+	for _, c := range prefix {
+		if !strings.ContainsRune("0123456789abcdef", c) {
+			return fmt.Errorf("pattern contains non-hex character %q", c)
+		}
+	}
+
+	workers := runtime.NumCPU()
+	fmt.Printf("=== Searching for address starting with 0x%s ===\n", prefix)
+	fmt.Printf("(%d workers, ~%.0f attempts expected on average)\n", workers, math.Pow(16, float64(len(prefix))))
+	fmt.Println()
+
+	type result struct {
+		key  *ecdsa.PrivateKey
+		addr string
+	}
+
+	var attempts atomic.Uint64
+	found := make(chan result, 1)
+	done := make(chan struct{})
+	var once sync.Once
+	var wg sync.WaitGroup
+	start := time.Now()
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+
+				key, err := crypto.GenerateKey()
+				if err != nil {
+					continue
+				}
+				attempts.Add(1)
+
+				addr := crypto.PubkeyToAddress(key.PublicKey)
+				if strings.HasPrefix(hex.EncodeToString(addr[:]), prefix) {
+					once.Do(func() {
+						found <- result{key: key, addr: addr.Hex()}
+						close(done)
+					})
+					return
+				}
+			}
+		}()
+	}
+
+	// Report progress periodically until a match is found
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+
+	var res result
+	for searching := true; searching; {
+		select {
+		case res = <-found:
+			searching = false
+		case <-ticker.C:
+			n := attempts.Load()
+			elapsed := time.Since(start).Seconds()
+			fmt.Printf("  ... %d attempts (%.0f keys/s)\n", n, float64(n)/elapsed)
+		}
+	}
+	wg.Wait()
+
+	fmt.Println()
+	fmt.Printf("Found after %d attempts in %s\n", attempts.Load(), time.Since(start).Round(time.Millisecond))
+	fmt.Printf("  Address:     %s\n", res.addr)
+	fmt.Printf("  Private Key: 0x%x\n", crypto.FromECDSA(res.key))
+	return nil
 }
 
 func generateEntropy(bitSize int) ([]byte, error) {
